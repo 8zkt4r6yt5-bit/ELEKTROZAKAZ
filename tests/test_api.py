@@ -9,6 +9,13 @@ import time
 from io import BytesIO
 from pathlib import Path
 
+# Keep test output readable on Windows consoles that default to legacy code pages.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
