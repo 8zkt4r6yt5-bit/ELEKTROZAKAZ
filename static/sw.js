@@ -1,6 +1,6 @@
 /* ЭлектроЗаказ 1.0.7 — shell cache only. API always needs network. */
-const CACHE = "elektrozakaz-shell-v1.0.7";
-const SHELL = ["/", "/static/css/app.css", "/static/js/app.js", "/static/icons/icon-192.png", "/manifest.webmanifest"];
+const CACHE = "elektrozakaz-shell-v1.0.9";
+const SHELL = ["/", "/static/css/app.css", "/static/js/app.js", "/static/icons/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
