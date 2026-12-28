@@ -1,0 +1,19 @@
+# Local Python environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local settings and secrets
+.env
+
+# Local database and uploaded customer files
+data/
+uploads/
+*.db
+*.sqlite
+*.sqlite3
+
+# Test / tooling artifacts
+.pytest_cache/
+.coverage
