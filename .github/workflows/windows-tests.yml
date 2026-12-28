@@ -26,28 +26,35 @@ jobs:
         run: python -m compileall -q app tests
       - name: Run API regression tests
         run: python tests/test_api.py
+      - name: Prepare launcher environment
+        shell: pwsh
+        run: |
+          python -m venv .venv
+          .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check --timeout 20 --retries 2 -r requirements.txt
       - name: Smoke-test Windows launcher
         shell: pwsh
         run: |
           $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c", "start.bat" -WorkingDirectory "$PWD" -PassThru -WindowStyle Hidden
           $ok = $false
           try {
-            for ($i = 0; $i -lt 90; $i++) {
+            for ($i = 0; $i -lt 60; $i++) {
               Start-Sleep -Seconds 2
               try {
                 $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
                 if ($health.ok -and $health.version -eq "1.0.9") {
-                  Write-Host "Windows launcher started ЭлектроЗаказ successfully."
+                  Write-Host "Windows launcher started ElektroZakaz successfully."
                   $ok = $true
                   break
                 }
               } catch {}
               if ($proc.HasExited) {
-                throw "start.bat exited before the health endpoint became available (exit code $($proc.ExitCode))."
+                $log = if (Test-Path "startup.log") { Get-Content "startup.log" -Raw } else { "startup.log was not created" }
+                throw "start.bat exited (code $($proc.ExitCode)). Startup log: $log"
               }
             }
             if (-not $ok) {
-              throw "Timed out waiting for ЭлектроЗаказ health endpoint."
+              $log = if (Test-Path "startup.log") { Get-Content "startup.log" -Raw } else { "startup.log was not created" }
+              throw "Timed out waiting for health endpoint. Startup log: $log"
             }
           } finally {
             if (-not $proc.HasExited) {
