@@ -409,6 +409,12 @@
         render();
       } catch (e) { toast(e.message, true); }
     };
+    $("orderMsg").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        $("sendOrderMsg").click();
+      }
+    });
     const pin = $("photoInput");
     if (pin) {
       pin.onchange = async () => {
@@ -501,6 +507,12 @@
           $("gMsg").value = "";
           loadChat();
         } catch (e) { toast(e.message, true); }
+      $("gMsg").addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          $("gSend").click();
+        }
+      });
       };
     } catch (e) { toast(e.message, true); }
   }
