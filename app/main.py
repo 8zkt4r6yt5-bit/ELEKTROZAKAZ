@@ -1071,7 +1071,11 @@ async def service_worker():
 
 
 def run():
+    import sys
     import uvicorn
+    # Windows consoles may use legacy code pages; banner output must not block startup.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ensure_dirs()
     assert_safe_to_bind()
     print(f"\n  {settings.app_name} v{settings.version}")
