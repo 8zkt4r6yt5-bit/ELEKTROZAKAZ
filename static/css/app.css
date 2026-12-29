@@ -166,6 +166,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .nav button[hidden] { display:none !important; }
 
 @media (max-width: 640px) {
+  .nav:has(button[hidden]) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   html, body { min-height:100%; overscroll-behavior-y:contain; }
   #app { width:100%; max-width:none; height:100dvh; }
   .topbar { padding: calc(10px + env(safe-area-inset-top)) 14px 10px; }
