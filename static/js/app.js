@@ -321,24 +321,7 @@
 
   async function loadFeed() {
     try {
-      const orders = await api("/api/orders");
-      const recent = orders.slice(0, 30);
-      const histories = await Promise.all(recent.map(async (order) => {
-        try {
-          const history = await api(`/api/orders/${order.id}/history`);
-          return history.map((item) => ({
-            ...item,
-            order_id: order.id,
-            order_number: order.number,
-            order_title: order.title,
-          }));
-        } catch (_) {
-          return [];
-        }
-      }));
-      const events = histories.flat().sort((a, b) =>
-        String(b.created_at || "").localeCompare(String(a.created_at || ""))
-      ).slice(0, 60);
+      const events = await api("/api/feed");
       main.innerHTML = `
         <div class="section-heading">
           <div><h2>Лента событий</h2><p class="muted">Последние изменения по заказам</p></div>
