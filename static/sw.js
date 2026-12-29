@@ -1,5 +1,5 @@
-/* ЭлектроЗаказ 1.0.9 — shell cache only. API always needs network. */
-const CACHE = "elektrozakaz-shell-v1.0.9-fix1";
+/* ЭлектроЗаказ 1.0.10 — shell cache only. API always needs network. */
+const CACHE = "elektrozakaz-shell-v1.0.10";
 const SHELL = ["/", "/static/css/app.css", "/static/js/app.js", "/static/icons/icon.svg", "/manifest.webmanifest"];
 
 self.addEventListener("install", (e) => {
