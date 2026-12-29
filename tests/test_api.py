@@ -62,7 +62,7 @@ def run():
 
     with TestClient(app) as client:
         r = client.get("/api/health")
-        assert r.status_code == 200 and r.json()["version"] == "1.0.9"
+        assert r.status_code == 200 and r.json()["version"] == "1.0.10"
         ok("health 1.0.9")
 
         # --- A: password gate ---
