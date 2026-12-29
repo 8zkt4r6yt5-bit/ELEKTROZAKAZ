@@ -1,4 +1,4 @@
-/* ЭлектроЗаказ 1.0.9 — frontend SPA */
+/* ЭлектроЗаказ 1.0.10 — frontend SPA */
 (() => {
   const state = {
     token: localStorage.getItem("ez_token") || "",
@@ -80,7 +80,8 @@
           if (state.tab === "chat") loadChat();
           else toast("Новое сообщение");
         } else if (msg.event?.startsWith("order")) {
-          if (["feed", "orders", "mine"].includes(state.tab)) loadOrders();
+          if (state.tab === "feed" && state.user?.role === "admin") loadFeed();
+          else if (["feed", "orders", "mine"].includes(state.tab)) loadOrders();
           toast("Обновление заказа");
         }
       } catch (_) {}
@@ -136,7 +137,14 @@
     stopWs();
     state.token = "";
     state.user = null;
+    state.selectedOrder = null;
+    state.tab = "feed";
     localStorage.removeItem("ez_token");
+    $("passInput").value = "";
+    $("loginError").classList.add("hidden");
+    $("regForm").classList.add("hidden");
+    $("loginForm").classList.remove("hidden");
+    document.querySelectorAll("#nav button").forEach((b) => { b.disabled = false; b.hidden = false; });
     setAuthUI(false);
   }
 
@@ -201,6 +209,8 @@
     }
     setAuthUI(true);
     document.querySelectorAll("#nav button").forEach((b) => (b.disabled = false));
+    const mineTab = document.querySelector('#nav [data-tab="mine"]');
+    if (mineTab) mineTab.hidden = state.user.role === "admin";
     $("userLabel").textContent = `${state.user.name} · ${state.user.role === "admin" ? "диспетчер" : "электрик"}`;
     $("fabNew").classList.toggle("hidden", state.user.role !== "admin");
     connectWs();
@@ -275,9 +285,89 @@
     try {
       const mine = state.tab === "mine";
       state.orders = await api("/api/orders" + (mine ? "?mine=1" : ""));
+      // Для электрика «Лента» — только новые заказы, «Заказы» — весь доступный список,
+      // «Мои» — только назначенные ему заказы.
+      if (state.tab === "feed" && state.user.role === "electrician") {
+        state.orders = state.orders.filter((o) => ["new", "has_responses"].includes(o.status));
+      }
       renderList();
     } catch (e) {
       toast(e.message, true);
+    }
+  }
+
+  function feedActionLabel(item) {
+    const labels = {
+      created: "Создан заказ",
+      published: "Заказ опубликован",
+      responded: "Новый отклик электрика",
+      withdrawn: "Отклик отозван",
+      assigned: "Назначен мастер",
+      status: "Изменён статус заказа",
+    };
+    if (item.action === "status" && item.detail) {
+      const status = String(item.detail).split(":")[0];
+      const statusLabels = {
+        assigned: "Назначен мастер",
+        in_progress: "В работе",
+        awaiting_confirm: "Ожидает подтверждения",
+        done: "Выполнен",
+        cancelled: "Отменён",
+      };
+      return `Статус: ${statusLabels[status] || status}`;
+    }
+    return labels[item.action] || "Обновление заказа";
+  }
+
+  async function loadFeed() {
+    try {
+      const orders = await api("/api/orders");
+      const recent = orders.slice(0, 30);
+      const histories = await Promise.all(recent.map(async (order) => {
+        try {
+          const history = await api(`/api/orders/${order.id}/history`);
+          return history.map((item) => ({
+            ...item,
+            order_id: order.id,
+            order_number: order.number,
+            order_title: order.title,
+          }));
+        } catch (_) {
+          return [];
+        }
+      }));
+      const events = histories.flat().sort((a, b) =>
+        String(b.created_at || "").localeCompare(String(a.created_at || ""))
+      ).slice(0, 60);
+      main.innerHTML = `
+        <div class="section-heading">
+          <div><h2>Лента событий</h2><p class="muted">Последние изменения по заказам</p></div>
+          <span class="section-count">${events.length}</span>
+        </div>
+        ${events.length ? events.map((item) => `
+          <article class="card feed-card">
+            <div class="feed-card-head">
+              <strong>${escapeHtml(feedActionLabel(item))}</strong>
+              <time class="meta">${escapeHtml(item.created_at || "")}</time>
+            </div>
+            <div class="feed-order-title">${escapeHtml(item.order_number)} · ${escapeHtml(item.order_title)}</div>
+            <div class="meta">${escapeHtml(item.user_name || "Система")}</div>
+            <button class="btn ghost" type="button" data-feed-open="${item.order_id}">Открыть заказ</button>
+          </article>`).join("") : `<div class="card muted">Событий пока нет</div>`}
+      `;
+      main.querySelectorAll("[data-feed-open]").forEach((btn) => {
+        btn.onclick = async () => {
+          try {
+            state.selectedOrder = await api(`/api/orders/${btn.dataset.feedOpen}`);
+            state.tab = "orders";
+            document.querySelectorAll("#nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === "orders"));
+            render();
+          } catch (e) { toast(e.message, true); }
+        };
+      });
+    } catch (e) {
+      toast(e.message, true);
+      main.innerHTML = `<div class="card error">${escapeHtml(e.message)}</div>`;
     }
   }
 
@@ -489,31 +579,38 @@
   async function loadChat() {
     try {
       state.messages = await api("/api/messages");
-      main.innerHTML = `<div class="chat-log" id="gChat"></div>
+      main.innerHTML = `<div class="chat-page">
+        <div class="chat-log" id="gChat"></div>
         <div class="composer">
-          <input id="gMsg" placeholder="Сообщение в группу…" />
-          <button class="btn" id="gSend">➤</button>
-        </div>`;
+          <input id="gMsg" placeholder="Сообщение в группу…" autocomplete="off" />
+          <button class="btn" id="gSend" type="button" aria-label="Отправить сообщение">➤</button>
+        </div>
+      </div>`;
       const box = $("gChat");
       box.innerHTML = state.messages.map((m) =>
         `<div class="msg ${m.user_id === state.user.id ? "me" : ""}"><div class="who">${escapeHtml(m.user_name)} · ${m.created_at || ""}</div>${escapeHtml(m.body)}</div>`
       ).join("");
       box.scrollTop = box.scrollHeight;
-      $("gSend").onclick = async () => {
+      const send = async () => {
         const body = $("gMsg").value.trim();
         if (!body) return;
+        const button = $("gSend");
+        button.disabled = true;
         try {
           await api("/api/messages", { method: "POST", json: { body, order_id: null } });
-          $("gMsg").value = "";
-          loadChat();
-        } catch (e) { toast(e.message, true); }
+          await loadChat();
+        } catch (e) {
+          toast(e.message, true);
+          button.disabled = false;
+        }
+      };
+      $("gSend").onclick = send;
       $("gMsg").addEventListener("keydown", (e) => {
         if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
-          $("gSend").click();
+          send();
         }
       });
-      };
     } catch (e) { toast(e.message, true); }
   }
 
@@ -574,7 +671,7 @@
         </div>
         <button class="btn danger block" id="btnLogout" style="margin-top:12px">Выйти</button>
       </div>
-      <div class="card muted" style="font-size:0.8rem">ЭлектроЗаказ 1.0.9</div>`;
+      <div class="card muted" style="font-size:0.8rem">ЭлектроЗаказ 1.0.10</div>`;
     $("btnPw").onclick = async () => {
       try {
         const data = await api("/api/auth/change-password", {
@@ -601,6 +698,7 @@
     }
     $("fabNew").classList.toggle("hidden", state.user?.role !== "admin" || state.tab === "newOrder");
     if (state.tab === "newOrder") return renderNewOrder();
+    if (state.tab === "feed" && state.user?.role === "admin") return loadFeed();
     if (state.tab === "chat") return loadChat();
     if (state.tab === "people") return loadPeople();
     if (state.tab === "profile") return loadProfile();
