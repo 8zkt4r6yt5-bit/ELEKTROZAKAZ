@@ -1,4 +1,4 @@
-"""ЭлектроЗаказ 1.0.9 — configuration."""
+"""ЭлектроЗаказ 1.0.10 — configuration."""
 from __future__ import annotations
 from pathlib import Path
 from pydantic_settings import BaseSettings
@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     app_name: str = "ЭлектроЗаказ"
-    version: str = "1.0.9"
+    version: str = "1.0.10"
     secret_key: str = "dev-secret-change-in-production-elektrozakaz-32chars"
     host: str = "127.0.0.1"
     port: int = 8765
