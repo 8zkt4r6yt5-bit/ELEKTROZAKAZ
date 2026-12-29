@@ -43,7 +43,7 @@ jobs:
               Start-Sleep -Seconds 2
               try {
                 $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
-                if ($health.ok -and $health.version -eq "1.0.9") {
+                if ($health.ok -and $health.version -eq "1.0.10") {
                   Write-Host "Windows launcher started ElektroZakaz successfully."
                   $ok = $true
                   break
