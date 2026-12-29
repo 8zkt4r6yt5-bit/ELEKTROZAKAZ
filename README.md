@@ -30,4 +30,4 @@
 python tests/test_api.py
 ```
 
-См. `TEST_REPORT.md`, `SECURITY_AUDIT.md`, `LIMITATIONS.md`, `.env.example`.
+См. `TEST_REPORT.md`, `SECURITY_AUDIT.md`, `LIMITATIONS.md`, `DEPLOYMENT.md`, `.env.example`.
