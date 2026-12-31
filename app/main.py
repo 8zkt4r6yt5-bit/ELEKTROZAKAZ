@@ -1,5 +1,5 @@
 """
-ЭлектроЗаказ 1.0.9 — FastAPI application.
+ЭлектроЗаказ 1.0.10 — FastAPI application.
 """
 from __future__ import annotations
 import math
@@ -785,6 +785,20 @@ async def set_status(oid: int, body: StatusIn, user: dict = Depends(current_user
         targets.add(row["assigned_to"])
     await hub.send_to(targets, "order_status", {"order_id": oid, "status": st})
     return await _order_dict(row, user)
+
+
+@app.get("/api/feed")
+async def activity_feed(admin: dict = Depends(require_admin)):
+    """Recent dispatcher activity, returned in one query for the activity feed."""
+    rows = await db.fetchall(
+        """SELECT h.id, h.order_id, h.user_id, h.action, h.detail, h.created_at,
+                  u.name AS user_name, o.number AS order_number, o.title AS order_title
+           FROM order_history h
+           JOIN orders o ON o.id=h.order_id
+           LEFT JOIN users u ON u.id=h.user_id
+           ORDER BY h.id DESC LIMIT 60"""
+    )
+    return [dict(row) for row in rows]
 
 
 @app.get("/api/orders/{oid}/history")

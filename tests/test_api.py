@@ -62,7 +62,7 @@ def run():
 
     with TestClient(app) as client:
         r = client.get("/api/health")
-        assert r.status_code == 200 and r.json()["version"] == "1.0.9"
+        assert r.status_code == 200 and r.json()["version"] == "1.0.10"
         ok("health 1.0.9")
 
         # --- A: password gate ---
@@ -527,6 +527,16 @@ def run():
         assert LEGACY in blob
         ok("admin still reads legacy history detail")
 
+
+        # Dispatcher activity feed: role-gated and returns event metadata.
+        r = client.get("/api/feed", headers=H)
+        assert r.status_code == 200, r.text
+        feed = r.json()
+        assert isinstance(feed, list)
+        assert any(item.get("order_id") == oid2 for item in feed)
+        r = client.get("/api/feed", headers=HE_C)
+        assert r.status_code == 403
+        ok("dispatcher activity feed: admin only + event payload")
 
         # UI-critical: must_change flow doesn't need stats (frontend unit via API sequence already covers gate)
         # compile check embedded
