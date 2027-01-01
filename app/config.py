@@ -1,4 +1,4 @@
-"""ЭлектроЗаказ 1.0.9 — configuration."""
+"""ЭлектроЗаказ 1.1 — configuration."""
 from __future__ import annotations
 from pathlib import Path
 from pydantic_settings import BaseSettings
@@ -8,23 +8,24 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     app_name: str = "ЭлектроЗаказ"
-    version: str = "1.0.9"
+    version: str = "1.1.0-rc1"
     secret_key: str = "dev-secret-change-in-production-elektrozakaz-32chars"
     host: str = "127.0.0.1"
     port: int = 8765
     db_path: Path = ROOT / "data" / "elektrozakaz.db"
     upload_dir: Path = ROOT / "uploads"
     max_upload_mb: int = 10
-    max_image_pixels: int = 25_000_000  # ~5000x5000
+    max_image_pixels: int = 25_000_000
     max_image_side: int = 8000
     default_commission_pct: float = 20.0
     access_token_expire_minutes: int = 60 * 24 * 14
     ws_ticket_ttl_seconds: int = 60
     invite_expire_hours: int = 72
-    login_max_attempts: int = 8
-    login_lockout_minutes: int = 15
-    # production: set ELEKTRO_REQUIRE_SECRET=1 or host not localhost
+    login_max_attempts: int = 30
+    login_lockout_minutes: int = 2
     require_secret: bool = False
+    # Comma-separated proxy IPs allowed to set X-Forwarded-For (empty = never trust XFF)
+    trusted_proxy_ips: str = ""
 
     class Config:
         env_prefix = "ELEKTRO_"
@@ -52,7 +53,6 @@ def is_weak_secret() -> bool:
 
 
 def assert_safe_to_bind() -> None:
-    """Refuse non-localhost bind with weak secret."""
     host = (settings.host or "").strip().lower()
     local = host in ("127.0.0.1", "localhost", "::1")
     if (settings.require_secret or not local) and is_weak_secret():

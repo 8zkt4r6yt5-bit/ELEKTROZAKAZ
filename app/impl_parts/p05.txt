@@ -1,0 +1,93 @@
+         body.dispatcher_comment.strip(), body.special_conditions.strip(),
+         status, user["id"], published),
+    )
+    await _hist(oid, user["id"], "created", status)
+    if body.publish:
+        await _hist(oid, user["id"], "published")
+        await hub.broadcast_all("order_new", {"order_id": oid})
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    return await _order_dict(row, user)
+
+
+@app.patch("/api/orders/{oid}")
+async def update_order(oid: int, body: OrderIn, user: dict = Depends(require_admin)):
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not row:
+        raise HTTPException(404)
+    if row["status"] in ("done", "cancelled"):
+        raise HTTPException(400, "Закрытый заказ нельзя редактировать")
+    pct = body.commission_pct if body.commission_pct is not None else row["commission_pct"]
+    if pct is None or not math.isfinite(float(pct)) or float(pct) < 0 or float(pct) > 100:
+        raise HTTPException(400, "commission_pct 0..100")
+    await db.execute(
+        """UPDATE orders SET title=?, description=?, district=?, address=?, price=?,
+           commission_pct=?, due_at=?, client_name=?, client_phone=?,
+           dispatcher_comment=?, special_conditions=?, updated_at=datetime('now') WHERE id=?""",
+        (body.title.strip(), body.description.strip(), body.district.strip(), body.address.strip(),
+         body.price, float(pct), body.due_at, body.client_name.strip(), auth.sanitize_phone(body.client_phone),
+         body.dispatcher_comment.strip(), body.special_conditions.strip(), oid),
+    )
+    if body.publish and row["status"] == "draft":
+        await db.execute(
+            "UPDATE orders SET status='new', published_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+            (oid,),
+        )
+        await _hist(oid, user["id"], "published")
+        await hub.broadcast_all("order_new", {"order_id": oid})
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    return await _order_dict(row, user)
+
+
+@app.post("/api/orders/{oid}/publish")
+async def publish_order(oid: int, user: dict = Depends(require_admin)):
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not row:
+        raise HTTPException(404)
+    if row["status"] != "draft":
+        raise HTTPException(400, "Уже опубликован")
+    await db.execute(
+        "UPDATE orders SET status='new', published_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+        (oid,),
+    )
+    await _hist(oid, user["id"], "published")
+    await hub.broadcast_all("order_new", {"order_id": oid})
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    return await _order_dict(row, user)
+
+
+@app.post("/api/orders/{oid}/respond")
+async def respond_order(oid: int, body: ResponseIn, user: dict = Depends(current_user)):
+    if user["role"] != "electrician":
+        raise HTTPException(403, "Только электрик может откликаться")
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not row or row["status"] not in ("new", "has_responses"):
+        raise HTTPException(400, "Заказ недоступен для отклика")
+    existing = await db.fetchone(
+        "SELECT id, status FROM responses WHERE order_id=? AND user_id=?", (oid, user["id"]),
+    )
+    if existing and existing["status"] == "pending":
+        raise HTTPException(400, "Вы уже откликнулись")
+    if existing:
+        await db.execute(
+            "UPDATE responses SET status='pending', note=?, created_at=datetime('now') WHERE id=?",
+            (body.note.strip(), existing["id"]),
+        )
+    else:
+        await db.execute(
+            "INSERT INTO responses(order_id,user_id,note) VALUES(?,?,?)",
+            (oid, user["id"], body.note.strip()),
+        )
+    await db.execute(
+        "UPDATE orders SET status='has_responses', updated_at=datetime('now') WHERE id=? AND status IN ('new','has_responses')",
+        (oid,),
+    )
+    # Never store personal response note in shared history (privacy)
+    await _hist(oid, user["id"], "responded", "")
+    await hub.send_to(await _admin_ids(), "order_response", {"order_id": oid, "user_id": user["id"]})
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    return await _order_dict(row, user)
+
+
+@app.post("/api/orders/{oid}/withdraw")
+async def withdraw_response(oid: int, user: dict = Depends(current_user)):
+    await db.execute(

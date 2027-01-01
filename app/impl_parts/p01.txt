@@ -1,0 +1,137 @@
+    specialization: str = Field(default="", max_length=120)
+
+    @field_validator("name", "login")
+    @classmethod
+    def non_blank(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("пустое значение")
+        return s
+
+
+class PasswordChangeIn(BaseModel):
+    current_password: str = Field(min_length=4, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class OrderIn(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    description: str = Field(default="", max_length=4000)
+    district: str = Field(default="", max_length=120)
+    address: str = Field(default="", max_length=300)
+    price: float = Field(default=0, ge=0)
+    commission_pct: float | None = None
+    due_at: str | None = None
+    client_name: str = Field(default="", max_length=120)
+    client_phone: str = Field(default="", max_length=32)
+    dispatcher_comment: str = Field(default="", max_length=2000)
+    special_conditions: str = Field(default="", max_length=2000)
+    publish: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def title_strip(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("title required")
+        return s
+
+    @field_validator("price")
+    @classmethod
+    def price_finite(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("invalid price")
+        return float(v)
+
+    @field_validator("commission_pct")
+    @classmethod
+    def commission_range(cls, v: float | None) -> float | None:
+        if v is None:
+            return v
+        if not math.isfinite(v) or v < 0 or v > 100:
+            raise ValueError("commission_pct must be 0..100")
+        return float(v)
+
+
+class ResponseIn(BaseModel):
+    note: str = Field(default="", max_length=500)
+
+
+class AssignIn(BaseModel):
+    user_id: int
+    reassign: bool = False  # explicit dispatcher override when already assigned
+
+
+class StatusIn(BaseModel):
+    status: str
+    reason: str = Field(default="", max_length=500)
+
+
+class MessageIn(BaseModel):
+    body: str = Field(min_length=1, max_length=4000)
+    order_id: int | None = None
+
+
+# ---------- auth deps ----------
+async def resolve_user_from_token(token: str) -> dict:
+    payload = auth.decode_token(token)
+    if not payload or "sub" not in payload:
+        raise HTTPException(401, "Сессия недействительна")
+    user = await auth.get_user_by_id(int(payload["sub"]))
+    if not user or not user.get("active"):
+        raise HTTPException(401, "Пользователь отключён")
+    token_sv = int(payload.get("sv") or 0)
+    db_sv = int(user.get("session_version") or 1)
+    if token_sv != db_sv:
+        raise HTTPException(401, "Сессия отозвана, войдите снова")
+    return user
+
+
+async def current_user(
+    request: Request,
+    cred: HTTPAuthorizationCredentials | None = Depends(security),
+) -> dict:
+    if not cred or not cred.credentials:
+        raise HTTPException(401, "Требуется авторизация")
+    user = await resolve_user_from_token(cred.credentials)
+    if user.get("must_change_password"):
+        path = request.url.path.rstrip("/")
+        allowed = {"/api/auth/me", "/api/auth/change-password", "/api/auth/login", "/api/health"}
+        if path not in allowed:
+            raise HTTPException(403, "Необходимо сменить первоначальный пароль перед работой с системой")
+    return user
+
+
+async def require_admin(user: dict = Depends(current_user)) -> dict:
+    if user["role"] != "admin":
+        raise HTTPException(403, "Только для диспетчера")
+    return user
+
+
+def _order_number() -> str:
+    return datetime.now().strftime("EZ-%Y%m%d-") + secrets.token_hex(2).upper()
+
+
+async def _hist(order_id: int, user_id: int | None, action: str, detail: str = "") -> None:
+    await db.execute(
+        "INSERT INTO order_history(order_id,user_id,action,detail) VALUES(?,?,?,?)",
+        (order_id, user_id, action, detail[:500]),
+    )
+
+
+async def can_access_order_private(order: dict, viewer: dict) -> bool:
+    if viewer["role"] == "admin":
+        return True
+    if order.get("assigned_to") and order["assigned_to"] == viewer["id"]:
+        return True
+    return False
+
+
+async def _admin_ids() -> list[int]:
+    rows = await db.fetchall("SELECT id FROM users WHERE role='admin' AND active=1")
+    return [r["id"] for r in rows]
+
+
+async def _order_dict(row, viewer: dict | None = None) -> dict:
+    o = dict(row)
+    is_admin = viewer and viewer.get("role") == "admin"

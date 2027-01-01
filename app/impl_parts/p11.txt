@@ -1,0 +1,44 @@
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await hub.disconnect(uid, ws)
+
+
+@app.get("/api/health")
+async def health():
+    return {"app": settings.app_name, "version": settings.version, "ok": True}
+
+
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+
+
+@app.get("/")
+async def index():
+    return FileResponse(STATIC / "index.html")
+
+
+@app.get("/manifest.webmanifest")
+async def manifest():
+    return FileResponse(STATIC / "manifest.webmanifest", media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+async def service_worker():
+    return FileResponse(STATIC / "sw.js", media_type="application/javascript")
+
+
+def run():
+    import sys
+    import uvicorn
+    # Windows consoles may use legacy code pages; banner output must not block startup.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    ensure_dirs()
+    assert_safe_to_bind()
+    print(f"\n  {settings.app_name} v{settings.version}")
+    print(f"  → http://{settings.host}:{settings.port}\n")
+    uvicorn.run("app.main:app", host=settings.host, port=settings.port, reload=False)
+
+
+if __name__ == "__main__":
+    run()

@@ -1,0 +1,89 @@
+    """Admin assign or reassign. Works after electrician self-accept.
+
+    Reassignment keeps status 'assigned' (or leaves in_progress/awaiting_confirm)
+    and records previous assignee in history. Does not require a pending response
+    when the order is already assigned (dispatcher override).
+    """
+    conn = await db.connect()
+    prev_assignee: int | None = None
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT * FROM orders WHERE id=?", (oid,))
+        row = await cur.fetchone()
+        if not row:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(404)
+        if row["status"] in ("done", "cancelled", "draft"):
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Нельзя назначить в этом статусе")
+        prev_assignee = int(row["assigned_to"]) if row["assigned_to"] is not None else None
+        if prev_assignee is not None and prev_assignee == int(body.user_id):
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Этот электрик уже назначен на заказ")
+        if prev_assignee is not None and not body.reassign:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(
+                409,
+                "Заказ уже назначен. Для смены исполнителя передайте reassign=true",
+            )
+        cur = await conn.execute("SELECT * FROM users WHERE id=?", (body.user_id,))
+        cand = await cur.fetchone()
+        if not cand or cand["role"] != "electrician" or not cand["active"]:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Кандидат неактивен или не электрик")
+        # First assign on free order: prefer pending response if any exist for this user;
+        # reassignment does not require a prior response.
+        if prev_assignee is None:
+            cur = await conn.execute(
+                "SELECT id FROM responses WHERE order_id=? AND user_id=? AND status IN ('pending','accepted')",
+                (oid, body.user_id),
+            )
+            has_resp = await cur.fetchone()
+            if not has_resp:
+                # allow assign without response (dispatcher pick) by creating accepted response
+                await conn.execute(
+                    "INSERT INTO responses(order_id,user_id,note,status) VALUES(?,?,?,?)",
+                    (oid, body.user_id, "", "accepted"),
+                )
+            new_status = "assigned"
+        else:
+            # reassign: keep work status if already in progress
+            new_status = row["status"] if row["status"] in ("in_progress", "awaiting_confirm") else "assigned"
+
+        if prev_assignee is None:
+            # First assign: atomic claim of free order (exactly one winner under concurrency)
+            cur = await conn.execute(
+                """UPDATE orders SET assigned_to=?, status=?, updated_at=datetime('now')
+                   WHERE id=? AND assigned_to IS NULL AND status NOT IN ('done','cancelled','draft')""",
+                (body.user_id, new_status, oid),
+            )
+        else:
+            # Reassignment: only if still held by the previous assignee we saw
+            cur = await conn.execute(
+                """UPDATE orders SET assigned_to=?, status=?, updated_at=datetime('now')
+                   WHERE id=? AND assigned_to=? AND status NOT IN ('done','cancelled','draft')""",
+                (body.user_id, new_status, oid, prev_assignee),
+            )
+        if cur.rowcount != 1:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(409, "Конфликт назначения")
+        # response bookkeeping
+        cur = await conn.execute(
+            "SELECT id FROM responses WHERE order_id=? AND user_id=?", (oid, body.user_id),
+        )
+        resp = await cur.fetchone()
+        if resp:
+            await conn.execute(
+                "UPDATE responses SET status='accepted' WHERE id=?", (resp["id"],),
+            )
+        else:
+            await conn.execute(
+                "INSERT INTO responses(order_id,user_id,note,status) VALUES(?,?,?,?)",
+                (oid, body.user_id, "", "accepted"),
+            )
+        await conn.execute(
+            "UPDATE responses SET status='rejected' WHERE order_id=? AND user_id!=? AND status IN ('pending','accepted')",
+            (oid, body.user_id),
+        )
+        action = "reassigned" if prev_assignee is not None else "assigned"
+        detail = f"user_id={body.user_id}"

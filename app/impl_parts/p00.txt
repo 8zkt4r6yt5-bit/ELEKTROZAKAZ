@@ -1,0 +1,134 @@
+"""
+ЭлектроЗаказ 1.1.0-rc1 — FastAPI application.
+"""
+from __future__ import annotations
+import math
+import secrets
+import time
+import uuid
+import warnings
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+from fastapi import (
+    Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect,
+)
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field, field_validator
+
+from .config import settings, ensure_dirs, ROOT, assert_safe_to_bind, is_weak_secret
+from . import db, auth
+from .ws import hub
+
+security = HTTPBearer(auto_error=False)
+
+STATUS_LABELS = {
+    "draft": "Черновик",
+    "new": "Новый",
+    "has_responses": "Есть отклики",
+    "assigned": "Назначен мастер",
+    "in_progress": "В работе",
+    "awaiting_confirm": "Ожидает подтверждения",
+    "done": "Выполнен",
+    "cancelled": "Отменён",
+}
+
+# role -> from_status -> allowed to_statuses
+ALLOWED_TRANSITIONS: dict[str, dict[str, set[str]]] = {
+    "electrician": {
+        "assigned": {"in_progress"},
+        "in_progress": {"awaiting_confirm"},
+    },
+    "admin": {
+        "awaiting_confirm": {"done", "cancelled"},
+        "assigned": {"cancelled", "in_progress"},
+        "in_progress": {"cancelled", "awaiting_confirm"},
+        "new": {"cancelled"},
+        "has_responses": {"cancelled"},
+        "draft": {"cancelled"},
+        # reopen only explicit
+        "done": set(),
+        "cancelled": set(),
+    },
+}
+
+
+def process_image(data: bytes) -> tuple[bytes, str]:
+    """Validate, strip EXIF, limit size, re-encode. Returns (bytes, ext)."""
+    from PIL import Image, ImageFile
+    Image.MAX_IMAGE_PIXELS = settings.max_image_pixels
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
+    if len(data) < 12:
+        raise ValueError("empty")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            im = Image.open(BytesIO(data))
+            im.load()
+    except Exception as e:
+        raise ValueError(f"decode: {type(e).__name__}") from e
+    if im.format not in ("JPEG", "PNG", "WEBP"):
+        raise ValueError("format")
+    w, h = im.size
+    if w > settings.max_image_side or h > settings.max_image_side:
+        raise ValueError("dimensions")
+    if w * h > settings.max_image_pixels:
+        raise ValueError("pixels")
+    # strip metadata by re-encoding
+    if im.mode not in ("RGB", "L", "RGBA"):
+        im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+    out = BytesIO()
+    fmt = im.format
+    if fmt == "JPEG" or (fmt is None and im.mode == "RGB"):
+        if im.mode == "RGBA":
+            im = im.convert("RGB")
+        im.save(out, format="JPEG", quality=85, optimize=True, exif=b"")
+        return out.getvalue(), ".jpg"
+    if fmt == "WEBP":
+        im.save(out, format="WEBP", quality=85, method=4)
+        return out.getvalue(), ".webp"
+    im.save(out, format="PNG", optimize=True)
+    return out.getvalue(), ".png"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ensure_dirs()
+    if is_weak_secret():
+        warnings.warn(
+            "ELEKTRO_SECRET_KEY не задан или слаб — только для локального демо.",
+            UserWarning,
+            stacklevel=1,
+        )
+    await db.init_db()
+    row = await db.fetchone("SELECT id FROM users WHERE role='admin' LIMIT 1")
+    if not row:
+        await db.execute(
+            "INSERT INTO users(role,name,phone,login,password_hash,specialization,must_change_password,session_version) VALUES(?,?,?,?,?,?,?,?)",
+            ("admin", "Диспетчер", "", "admin", auth.hash_password("admin123"), "диспетчерская", 1, 1),
+        )
+    yield
+
+
+app = FastAPI(title=settings.app_name, version=settings.version, lifespan=lifespan)
+STATIC = ROOT / "static"
+UPLOADS = settings.upload_dir
+
+
+# ---------- models ----------
+class LoginIn(BaseModel):
+    login: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=4, max_length=128)
+
+
+class RegisterIn(BaseModel):
+    invite_code: str = Field(min_length=4, max_length=64)
+    name: str = Field(min_length=2, max_length=80)
+    phone: str = Field(default="", max_length=32)
+    login: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
