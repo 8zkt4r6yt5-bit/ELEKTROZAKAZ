@@ -1,10 +1,8 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
 cd "$(dirname "$0")"
-mkdir -p data uploads
-python3 -m venv .venv
+echo "ElektroZakaz 1.1.0-rc1"
+if [[ ! -d .venv ]]; then python3 -m venv .venv; fi
 source .venv/bin/activate
-pip install -q -U pip
 pip install -q -r requirements.txt
-echo "ЭлектроЗаказ 1.0.9 → http://127.0.0.1:8765  (admin / admin123 — смените пароль)"
-python -m app.main
+exec python -m uvicorn app.main:app --host 127.0.0.1 --port 8765

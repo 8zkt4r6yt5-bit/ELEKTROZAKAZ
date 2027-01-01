@@ -1,1 +1,1 @@
-# ЭлектроЗаказ 1.0
+"""ElektroZakaz application package."""
