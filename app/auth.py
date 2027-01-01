@@ -51,29 +51,49 @@ def _lockout_since_str() -> str:
 
 
 async def count_recent_failed_logins(login: str, ip: str = "") -> int:
-    """Failed attempts for this login within the lockout window. Per-login only (not global)."""
-    row = await db.fetchone(
-        "SELECT COUNT(*) AS c FROM login_attempts WHERE login=? AND ok=0 AND created_at>=?",
-        (login.lower().strip(), _lockout_since_str()),
-    )
-    return int(row["c"]) if row else 0
+    """Failed attempts for this login from this IP within the lockout window.
 
-
-async def lockout_retry_after_seconds(login: str) -> int:
-    """Seconds until failed-attempt count can drop below login_max_attempts.
-
-    Uses the N-th most recent failure in the window (N = max_attempts): when that
-    row ages past login_lockout_minutes, the account is unlocked. Always >= 1 if locked.
+    Lockout is scoped to (login, ip) so a third party cannot lock out a legitimate
+    user who authenticates from a different address. Empty IP falls back to
+    login-only count (rare: no client address).
     """
     login_s = login.lower().strip()
     since = _lockout_since_str()
-    rows = await db.fetchall(
-        """SELECT created_at FROM login_attempts
-           WHERE login=? AND ok=0 AND created_at>=?
-           ORDER BY created_at DESC
-           LIMIT ?""",
-        (login_s, since, settings.login_max_attempts),
-    )
+    ip_s = (ip or "")[:64]
+    if ip_s:
+        row = await db.fetchone(
+            "SELECT COUNT(*) AS c FROM login_attempts WHERE login=? AND ok=0 AND created_at>=? AND ip=?",
+            (login_s, since, ip_s),
+        )
+    else:
+        row = await db.fetchone(
+            "SELECT COUNT(*) AS c FROM login_attempts WHERE login=? AND ok=0 AND created_at>=?",
+            (login_s, since),
+        )
+    return int(row["c"]) if row else 0
+
+
+async def lockout_retry_after_seconds(login: str, ip: str = "") -> int:
+    """Seconds until (login, ip) fail count can drop below login_max_attempts."""
+    login_s = login.lower().strip()
+    since = _lockout_since_str()
+    ip_s = (ip or "")[:64]
+    if ip_s:
+        rows = await db.fetchall(
+            """SELECT created_at FROM login_attempts
+               WHERE login=? AND ok=0 AND created_at>=? AND ip=?
+               ORDER BY created_at DESC
+               LIMIT ?""",
+            (login_s, since, ip_s, settings.login_max_attempts),
+        )
+    else:
+        rows = await db.fetchall(
+            """SELECT created_at FROM login_attempts
+               WHERE login=? AND ok=0 AND created_at>=?
+               ORDER BY created_at DESC
+               LIMIT ?""",
+            (login_s, since, settings.login_max_attempts),
+        )
     if not rows or len(rows) < settings.login_max_attempts:
         return 0
     oldest_blocking = rows[-1]["created_at"]
