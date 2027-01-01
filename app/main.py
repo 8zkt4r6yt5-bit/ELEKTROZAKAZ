@@ -5,22 +5,20 @@ from pathlib import Path
 
 _p = Path(__file__).resolve().parent
 _impl = _p / "main_impl.py"
-_a = _p / "main_full_a.txt"
-_b = _p / "main_full_b.txt"
+_parts = [_p / f"main_full_p{i}.txt" for i in range(3)]
 
 if not _impl.exists():
-    if not (_a.exists() and _b.exists()):
+    if not all(p.exists() for p in _parts):
         raise RuntimeError(
-            "app/main_impl.py missing and main_full_a.txt/main_full_b.txt not found"
+            "app/main_impl.py missing and main_full_p*.txt not found"
         )
     _impl.write_text(
-        _a.read_text(encoding="utf-8") + _b.read_text(encoding="utf-8"),
+        "".join(p.read_text(encoding="utf-8") for p in _parts),
         encoding="utf-8",
     )
 
 from .main_impl import app  # noqa: E402
 
-# Re-export symbols used by tests / extensions
 from .main_impl import (  # noqa: E402,F401
     current_user,
     require_admin,
