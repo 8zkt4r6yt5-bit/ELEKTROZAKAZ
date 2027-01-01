@@ -44,16 +44,56 @@ def decode_token(token: str) -> dict[str, Any] | None:
         return None
 
 
+def _lockout_since_str() -> str:
+    return (
+        datetime.now(timezone.utc) - timedelta(minutes=settings.login_lockout_minutes)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+
 async def count_recent_failed_logins(login: str, ip: str = "") -> int:
-    since = (datetime.now(timezone.utc) - timedelta(minutes=settings.login_lockout_minutes)).strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
-    # throttle by login OR same IP attempts on this login
+    """Failed attempts for this login within the lockout window. Per-login only (not global)."""
     row = await db.fetchone(
         "SELECT COUNT(*) AS c FROM login_attempts WHERE login=? AND ok=0 AND created_at>=?",
-        (login.lower().strip(), since),
+        (login.lower().strip(), _lockout_since_str()),
     )
     return int(row["c"]) if row else 0
+
+
+async def lockout_retry_after_seconds(login: str) -> int:
+    """Seconds until failed-attempt count can drop below login_max_attempts.
+
+    Uses the N-th most recent failure in the window (N = max_attempts): when that
+    row ages past login_lockout_minutes, the account is unlocked. Always >= 1 if locked.
+    """
+    login_s = login.lower().strip()
+    since = _lockout_since_str()
+    rows = await db.fetchall(
+        """SELECT created_at FROM login_attempts
+           WHERE login=? AND ok=0 AND created_at>=?
+           ORDER BY created_at DESC
+           LIMIT ?""",
+        (login_s, since, settings.login_max_attempts),
+    )
+    if not rows or len(rows) < settings.login_max_attempts:
+        return 0
+    oldest_blocking = rows[-1]["created_at"]
+    try:
+        ts = datetime.strptime(str(oldest_blocking)[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc
+        )
+    except ValueError:
+        return max(60, settings.login_lockout_minutes * 60)
+    unlock_at = ts + timedelta(minutes=settings.login_lockout_minutes)
+    remaining = int((unlock_at - datetime.now(timezone.utc)).total_seconds())
+    return max(1, remaining)
+
+
+def format_retry_message(retry_after_seconds: int) -> str:
+    s = max(1, int(retry_after_seconds))
+    if s < 60:
+        return f"Слишком много неудачных попыток входа. Повторите через {s} с."
+    mins = (s + 59) // 60
+    return f"Слишком много неудачных попыток входа. Повторите через {mins} мин."
 
 
 async def record_login_attempt(login: str, ok: bool, ip: str = "") -> None:
