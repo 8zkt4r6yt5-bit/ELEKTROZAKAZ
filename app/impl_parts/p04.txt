@@ -1,0 +1,95 @@
+    exp = (datetime.now(timezone.utc) + timedelta(hours=settings.invite_expire_hours)).strftime("%Y-%m-%d %H:%M:%S")
+    await db.execute("INSERT INTO invites(code, created_by, expires_at) VALUES(?,?,?)", (code, admin["id"], exp))
+    return {"code": code, "expires_at": exp, "link_hint": f"?invite={code}"}
+
+
+@app.get("/api/invites")
+async def list_invites(admin: dict = Depends(require_admin)):
+    rows = await db.fetchall(
+        "SELECT id, code, expires_at, used_by, used_at, created_at FROM invites ORDER BY id DESC LIMIT 50"
+    )
+    return [dict(r) for r in rows]
+
+
+# ---------- users ----------
+@app.get("/api/users")
+async def list_users(user: dict = Depends(current_user)):
+    if user["role"] != "admin":
+        rows = await db.fetchall(
+            "SELECT id, role, name, specialization, active, created_at FROM users WHERE active=1 ORDER BY name"
+        )
+        return [{"id": r["id"], "role": r["role"], "name": r["name"], "specialization": r["specialization"] or "",
+                 "active": bool(r["active"]), "phone": "", "login": ""} for r in rows]
+    rows = await db.fetchall("SELECT * FROM users ORDER BY role, name")
+    return [auth.public_user(dict(r), viewer=user) for r in rows]
+
+
+@app.post("/api/users/{uid}/active")
+async def set_user_active(uid: int, payload: dict, admin: dict = Depends(require_admin)):
+    active = 1 if payload.get("active") else 0
+    u = await auth.get_user_by_id(uid)
+    if not u:
+        raise HTTPException(404, "Не найден")
+    if u["role"] == "admin" and not active:
+        # prevent disabling last admin
+        cnt = await db.fetchone("SELECT COUNT(*) AS c FROM users WHERE role='admin' AND active=1 AND id!=?", (uid,))
+        if not cnt or cnt["c"] < 1:
+            raise HTTPException(400, "Нельзя отключить последнего администратора")
+        if uid == admin["id"]:
+            raise HTTPException(400, "Нельзя отключить самого себя")
+    await db.execute("UPDATE users SET active=?, updated_at=datetime('now') WHERE id=?", (active, uid))
+    if not active:
+        await auth.bump_session_version(uid)
+        await hub.force_disconnect(uid)
+    return {"ok": True, "active": bool(active)}
+
+
+# ---------- orders ----------
+@app.get("/api/orders")
+async def list_orders(status: str | None = None, q: str | None = None, mine: bool = False, user: dict = Depends(current_user)):
+    sql = "SELECT * FROM orders WHERE 1=1"
+    params: list[Any] = []
+    if user["role"] != "admin":
+        sql += " AND (status != 'draft' OR created_by=?)"
+        params.append(user["id"])
+    if mine and user["role"] != "admin":
+        sql += " AND assigned_to=?"
+        params.append(user["id"])
+    if status:
+        sql += " AND status=?"
+        params.append(status)
+    if q:
+        sql += " AND (number LIKE ? OR title LIKE ? OR district LIKE ?)"
+        like = f"%{q}%"
+        params.extend([like, like, like])
+    sql += " ORDER BY COALESCE(published_at, created_at) DESC LIMIT 200"
+    rows = await db.fetchall(sql, tuple(params))
+    return [await _order_dict(r, user) for r in rows]
+
+
+@app.get("/api/orders/{oid}")
+async def get_order(oid: int, user: dict = Depends(current_user)):
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not row:
+        raise HTTPException(404, "Заказ не найден")
+    if row["status"] == "draft" and user["role"] != "admin" and row["created_by"] != user["id"]:
+        raise HTTPException(404, "Заказ не найден")
+    return await _order_dict(row, user)
+
+
+@app.post("/api/orders")
+async def create_order(body: OrderIn, user: dict = Depends(require_admin)):
+    num = _order_number()
+    pct = body.commission_pct if body.commission_pct is not None else settings.default_commission_pct
+    if pct < 0 or pct > 100 or not math.isfinite(pct):
+        raise HTTPException(400, "commission_pct 0..100")
+    status = "new" if body.publish else "draft"
+    published = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if body.publish else None
+    oid = await db.execute(
+        """INSERT INTO orders(
+            number,title,description,district,address,price,commission_pct,due_at,
+            client_name,client_phone,dispatcher_comment,special_conditions,status,created_by,published_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (num, body.title.strip(), body.description.strip(), body.district.strip(),
+         body.address.strip(), body.price, pct, body.due_at,
+         body.client_name.strip(), auth.sanitize_phone(body.client_phone),
