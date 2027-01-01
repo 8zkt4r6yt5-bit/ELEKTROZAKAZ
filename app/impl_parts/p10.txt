@@ -1,0 +1,123 @@
+        if order["assigned_to"]:
+            targets = list(set(targets) | {order["assigned_to"]})
+    else:
+        rows = await db.fetchall("SELECT id FROM users WHERE active=1")
+        targets = [r["id"] for r in rows]
+    mid = await db.execute(
+        "INSERT INTO messages(order_id,user_id,body) VALUES(?,?,?)",
+        (body.order_id, user["id"], body.body.strip()),
+    )
+    row = await db.fetchone(
+        """SELECT m.*, u.name AS user_name, u.role AS user_role FROM messages m
+           JOIN users u ON u.id=m.user_id WHERE m.id=?""",
+        (mid,),
+    )
+    data = dict(row)
+    await hub.send_to(targets, "message", data)
+    return data
+
+
+@app.get("/api/stats")
+async def stats(admin: dict = Depends(require_admin)):
+    async def cnt(status: str | None = None) -> int:
+        if status:
+            r = await db.fetchone("SELECT COUNT(*) AS c FROM orders WHERE status=?", (status,))
+        else:
+            r = await db.fetchone("SELECT COUNT(*) AS c FROM orders")
+        return int(r["c"]) if r else 0
+    active_el = await db.fetchone("SELECT COUNT(*) AS c FROM users WHERE role='electrician' AND active=1")
+    return {
+        "total": await cnt(),
+        "new": await cnt("new") + await cnt("has_responses"),
+        "in_progress": await cnt("assigned") + await cnt("in_progress") + await cnt("awaiting_confirm"),
+        "done": await cnt("done"),
+        "cancelled": await cnt("cancelled"),
+        "electricians_active": int(active_el["c"]) if active_el else 0,
+    }
+
+
+# ---------- websocket (ticket-based) ----------
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket, ticket: str = ""):
+    if not ticket:
+        await ws.close(code=4401)
+        return
+    # Atomic: SELECT + mark used in one IMMEDIATE transaction
+    conn = await db.connect()
+    uid = None
+    ticket_sv = None
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT * FROM ws_tickets WHERE ticket=?", (ticket,))
+        row = await cur.fetchone()
+        now = time.time()
+        if not row or row["used"] or float(row["expires_at"]) < now:
+            await conn.execute("ROLLBACK")
+            await ws.close(code=4401)
+            return
+        cur = await conn.execute(
+            "UPDATE ws_tickets SET used=1 WHERE ticket=? AND used=0 AND expires_at>=?",
+            (ticket, now),
+        )
+        if cur.rowcount != 1:
+            await conn.execute("ROLLBACK")
+            await ws.close(code=4401)
+            return
+        uid = int(row["user_id"])
+        ticket_sv = int(row["session_version"])
+        await conn.commit()
+    except Exception:
+        try:
+            await conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        await ws.close(code=4401)
+        return
+    finally:
+        await conn.close()
+
+    async def _user_ws_allowed(u: dict | None) -> bool:
+        if not u or not u.get("active"):
+            return False
+        if u.get("must_change_password"):
+            return False
+        if int(u.get("session_version") or 1) != ticket_sv:
+            return False
+        return True
+
+    user = await auth.get_user_by_id(uid)
+    if not await _user_ws_allowed(user):
+        # session mismatch / inactive before accept-register
+        code = 4403 if (user and not user.get("active")) or (user and user.get("must_change_password")) else 4401
+        await ws.close(code=code)
+        return
+
+    # Test hooks: controllable pause between first auth check and hub registration
+    # threading.Event so tests outside the ASGI loop can coordinate
+    from . import ws_hooks
+    import asyncio as _asyncio
+    if ws_hooks.entered_before_connect is not None:
+        ws_hooks.entered_before_connect.set()
+    if ws_hooks.pause_before_connect is not None:
+        await _asyncio.to_thread(ws_hooks.pause_before_connect.wait)
+
+    await hub.connect(uid, ws)
+
+    if ws_hooks.entered_after_connect is not None:
+        ws_hooks.entered_after_connect.set()
+    if ws_hooks.pause_after_connect is not None:
+        await _asyncio.to_thread(ws_hooks.pause_after_connect.wait)
+
+    # Re-check after registration (TOCTOU: disable / session bump while connecting)
+    user2 = await auth.get_user_by_id(uid)
+    if not await _user_ws_allowed(user2):
+        await hub.disconnect(uid, ws)
+        try:
+            await ws.close(code=4403)
+        except Exception:
+            pass
+        return
+
+    try:
+        while True:
+            await ws.receive_text()
