@@ -1,0 +1,113 @@
+            d["detail"] = ""
+        out.append(d)
+    return out
+
+
+# ---------- photos ----------
+@app.post("/api/orders/{oid}/photos")
+async def upload_photo(oid: int, kind: str = "object", file: UploadFile = File(...), user: dict = Depends(current_user)):
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    if not row:
+        raise HTTPException(404)
+    if user["role"] == "electrician" and row["assigned_to"] != user["id"]:
+        raise HTTPException(403)
+    if user["role"] == "electrician" and kind == "object":
+        raise HTTPException(403, "Только диспетчер добавляет фото объекта")
+    if kind not in ("object", "result"):
+        raise HTTPException(400)
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(400, f"Файл больше {settings.max_upload_mb} МБ")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(400, "Пустой файл")
+    try:
+        processed, ext = process_image(data)
+    except ValueError:
+        raise HTTPException(400, "Файл не является допустимым изображением (JPG/PNG/WEBP)")
+    name = f"{oid}_{uuid.uuid4().hex[:10]}{ext}"
+    dest = UPLOADS / "orders" / name
+    dest.write_bytes(processed)
+    rel = f"orders/{name}"
+    try:
+        pid = await db.execute(
+            "INSERT INTO order_photos(order_id,path,uploaded_by,kind) VALUES(?,?,?,?)",
+            (oid, rel, user["id"], kind),
+        )
+    except Exception:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    targets = set(await _admin_ids())
+    if row["assigned_to"]:
+        targets.add(row["assigned_to"])
+    await hub.send_to(targets, "order_updated", {"order_id": oid})
+    return {"id": pid, "path": rel, "kind": kind}
+
+
+@app.get("/api/files/{subdir}/{filename}")
+async def get_file(subdir: str, filename: str, user: dict = Depends(current_user)):
+    if subdir not in ("orders",):
+        raise HTTPException(404, "Каталог недоступен")
+    if "/" in filename or "\\" in filename or ".." in filename or filename.startswith("."):
+        raise HTTPException(403, "Недопустимое имя файла")
+    base = (UPLOADS / subdir).resolve()
+    path = (base / filename).resolve()
+    try:
+        path.relative_to(base)
+    except ValueError:
+        raise HTTPException(403)
+    if not path.is_file():
+        raise HTTPException(404)
+    rel = f"orders/{filename}"
+    photo = await db.fetchone("SELECT * FROM order_photos WHERE path=?", (rel,))
+    if not photo:
+        raise HTTPException(404)
+    order = await db.fetchone("SELECT * FROM orders WHERE id=?", (photo["order_id"],))
+    if not order or not await can_access_order_private(dict(order), user):
+        raise HTTPException(403, "Нет доступа к файлу")
+    return FileResponse(path)
+
+
+# ---------- messages ----------
+@app.get("/api/messages")
+async def list_messages(order_id: int | None = None, user: dict = Depends(current_user)):
+    if order_id is not None:
+        order = await db.fetchone("SELECT * FROM orders WHERE id=?", (order_id,))
+        if not order:
+            raise HTTPException(404)
+        if not await can_access_order_private(dict(order), user):
+            raise HTTPException(403, "Нет доступа к переписке заказа")
+        rows = await db.fetchall(
+            """SELECT m.*, u.name AS user_name, u.role AS user_role FROM messages m
+               JOIN users u ON u.id=m.user_id WHERE m.order_id=? ORDER BY m.id LIMIT 500""",
+            (order_id,),
+        )
+    else:
+        rows = await db.fetchall(
+            """SELECT m.*, u.name AS user_name, u.role AS user_role FROM messages m
+               JOIN users u ON u.id=m.user_id WHERE m.order_id IS NULL ORDER BY m.id DESC LIMIT 100"""
+        )
+        rows = list(reversed(rows))
+    return [dict(r) for r in rows]
+
+
+@app.post("/api/messages")
+async def post_message(body: MessageIn, user: dict = Depends(current_user)):
+    if body.order_id is not None:
+        order = await db.fetchone("SELECT * FROM orders WHERE id=?", (body.order_id,))
+        if not order:
+            raise HTTPException(404)
+        if not await can_access_order_private(dict(order), user):
+            raise HTTPException(403, "Нет доступа к переписке заказа")
+        targets = await _admin_ids()
