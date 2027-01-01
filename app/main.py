@@ -1,33 +1,32 @@
-"""ЭлектроЗаказ 1.1.0-rc1 — entry. Assembles main_impl from base64 parts."""
+"""ЭлектроЗаказ 1.1.0-rc1 — entry. Assembles main_impl from text parts."""
 from __future__ import annotations
 
-import base64
 from pathlib import Path
 
 _p = Path(__file__).resolve().parent
 _impl = _p / "main_impl.py"
-_b64dir = _p / "b64"
-_EXPECTED = [f"part_{i:02d}.txt" for i in range(7)]
+_partdir = _p / "impl_parts"
+_N = 12
+_EXPECTED = [f"p{j:02d}.txt" for j in range(_N)]
 
 
 def _assemble_if_needed() -> None:
     if _impl.exists():
         return
-    if not _b64dir.is_dir():
+    if not _partdir.is_dir():
         raise RuntimeError(
-            "app/main_impl.py missing and app/b64/ directory not found. "
+            "app/main_impl.py missing and app/impl_parts/ not found. "
             "Restore full sources from ELEKTROZAKAZ_1.1.0-rc1.zip."
         )
-    missing = [name for name in _EXPECTED if not (_b64dir / name).is_file()]
+    missing = [name for name in _EXPECTED if not (_partdir / name).is_file()]
     if missing:
         raise RuntimeError(
-            "app/main_impl.py missing and incomplete b64 parts: "
+            "app/main_impl.py missing and incomplete impl_parts: "
             + ", ".join(missing)
             + ". Do not assemble partial main_impl."
         )
-    data = "".join((_b64dir / name).read_text() for name in _EXPECTED)
-    raw = base64.b64decode(data)
-    _impl.write_bytes(raw)
+    text = "".join((_partdir / name).read_text(encoding="utf-8") for name in _EXPECTED)
+    _impl.write_text(text, encoding="utf-8")
 
 
 _assemble_if_needed()
