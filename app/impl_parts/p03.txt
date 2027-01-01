@@ -1,0 +1,103 @@
+        raise HTTPException(401, "Неверный логин или пароль")
+    if not user.get("active"):
+        raise HTTPException(403, "Аккаунт отключён")
+    await auth.record_login_attempt(login_s, True, ip)
+    token = auth.create_access_token(user)
+    return {"token": token, "user": auth.public_user(user)}
+
+
+@app.post("/api/auth/register")
+async def register(body: RegisterIn):
+    code = body.invite_code.strip().upper()
+    login_s = auth.sanitize_login(body.login)
+    if not login_s or len(login_s) < 3:
+        raise HTTPException(400, "Некорректный логин")
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Укажите имя")
+    conn = await db.connect()
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT * FROM invites WHERE code=? AND used_by IS NULL", (code,))
+        inv = await cur.fetchone()
+        if not inv:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Приглашение недействительно")
+        if inv["expires_at"] < datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"):
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Срок приглашения истёк")
+        cur = await conn.execute("SELECT id FROM users WHERE login=?", (login_s,))
+        if await cur.fetchone():
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Логин уже занят")
+        cur = await conn.execute(
+            "INSERT INTO users(role,name,phone,login,password_hash,specialization,session_version) VALUES(?,?,?,?,?,?,?)",
+            ("electrician", name, auth.sanitize_phone(body.phone), login_s,
+             auth.hash_password(body.password), body.specialization.strip(), 1),
+        )
+        uid = cur.lastrowid
+        cur2 = await conn.execute(
+            "UPDATE invites SET used_by=?, used_at=datetime('now') WHERE id=? AND used_by IS NULL",
+            (uid, inv["id"]),
+        )
+        if cur2.rowcount != 1:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(409, "Приглашение уже использовано")
+        await conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            await conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise HTTPException(400, f"Не удалось зарегистрироваться: {type(e).__name__}")
+    finally:
+        await conn.close()
+    user = await auth.get_user_by_id(uid)
+    token = auth.create_access_token(user)
+    return {"token": token, "user": auth.public_user(user)}
+
+
+@app.get("/api/auth/me")
+async def me(user: dict = Depends(current_user)):
+    return auth.public_user(user)
+
+
+@app.post("/api/auth/change-password")
+async def change_password(body: PasswordChangeIn, user: dict = Depends(current_user)):
+    if not auth.verify_password(body.current_password, user["password_hash"]):
+        raise HTTPException(400, "Текущий пароль неверен")
+    if len(body.new_password) < 8:
+        raise HTTPException(400, "Новый пароль не короче 8 символов")
+    if body.new_password == body.current_password:
+        raise HTTPException(400, "Новый пароль должен отличаться")
+    # update password + clear must_change + bump session (invalidate old tokens)
+    await db.execute(
+        "UPDATE users SET password_hash=?, must_change_password=0, session_version=session_version+1, updated_at=datetime('now') WHERE id=?",
+        (auth.hash_password(body.new_password), user["id"]),
+    )
+    await hub.force_disconnect(user["id"])
+    user2 = await auth.get_user_by_id(user["id"])
+    # issue NEW token with new session_version
+    token = auth.create_access_token(user2)
+    return {"ok": True, "token": token, "user": auth.public_user(user2)}
+
+
+@app.post("/api/auth/ws-ticket")
+async def ws_ticket(user: dict = Depends(current_user)):
+    if user.get("must_change_password"):
+        raise HTTPException(403, "Сначала смените пароль")
+    ticket = secrets.token_urlsafe(24)
+    exp = time.time() + settings.ws_ticket_ttl_seconds
+    await db.execute(
+        "INSERT INTO ws_tickets(ticket,user_id,session_version,expires_at,used) VALUES(?,?,?,?,0)",
+        (ticket, user["id"], int(user.get("session_version") or 1), exp),
+    )
+    return {"ticket": ticket, "expires_in": settings.ws_ticket_ttl_seconds}
+
+
+# ---------- invites ----------
+@app.post("/api/invites")
+async def create_invite(admin: dict = Depends(require_admin)):
+    code = secrets.token_hex(4).upper()
