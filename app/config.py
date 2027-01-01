@@ -1,4 +1,4 @@
-"""ЭлектроЗаказ 1.0.9 — configuration."""
+"""ЭлектроЗаказ 1.1 (B2) — configuration."""
 from __future__ import annotations
 from pathlib import Path
 from pydantic_settings import BaseSettings
@@ -8,7 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     app_name: str = "ЭлектроЗаказ"
-    version: str = "1.0.9"
+    version: str = "1.1.0-b2"
     secret_key: str = "dev-secret-change-in-production-elektrozakaz-32chars"
     host: str = "127.0.0.1"
     port: int = 8765
@@ -21,8 +21,9 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 60 * 24 * 14
     ws_ticket_ttl_seconds: int = 60
     invite_expire_hours: int = 72
-    login_max_attempts: int = 8
-    login_lockout_minutes: int = 15
+    # B2 / TZ §9: high fail threshold, short window, retry_after_seconds
+    login_max_attempts: int = 30
+    login_lockout_minutes: int = 2
     # production: set ELEKTRO_REQUIRE_SECRET=1 or host not localhost
     require_secret: bool = False
 
