@@ -1,0 +1,97 @@
+        "UPDATE responses SET status='withdrawn' WHERE order_id=? AND user_id=? AND status='pending'",
+        (oid, user["id"]),
+    )
+    pending = await db.fetchone("SELECT COUNT(*) AS c FROM responses WHERE order_id=? AND status='pending'", (oid,))
+    if pending and pending["c"] == 0:
+        row = await db.fetchone("SELECT status, assigned_to FROM orders WHERE id=?", (oid,))
+        if row and row["status"] == "has_responses" and not row["assigned_to"]:
+            await db.execute("UPDATE orders SET status='new', updated_at=datetime('now') WHERE id=?", (oid,))
+    await _hist(oid, user["id"], "withdrawn")
+    await hub.broadcast_all("order_updated", {"order_id": oid})
+    return {"ok": True}
+
+
+@app.post("/api/orders/{oid}/accept")
+async def accept_order(oid: int, user: dict = Depends(current_user)):
+    """Electrician self-accept: atomic assign to current user if order is free.
+
+    Keeps admin /assign for manual assign and reassignment.
+    Concurrent accepts: exactly one winner (BEGIN IMMEDIATE + rowcount).
+    """
+    if user["role"] != "electrician":
+        raise HTTPException(403, "Принять заказ может только электрик")
+    if not user.get("active", 1):
+        raise HTTPException(403, "Аккаунт отключён")
+    conn = await db.connect()
+    try:
+        await conn.execute("BEGIN IMMEDIATE")
+        cur = await conn.execute("SELECT * FROM orders WHERE id=?", (oid,))
+        row = await cur.fetchone()
+        if not row:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(404, "Заказ не найден")
+        st = row["status"]
+        if st in ("done", "cancelled", "draft"):
+            await conn.execute("ROLLBACK")
+            raise HTTPException(400, "Заказ недоступен")
+        if row["assigned_to"] is not None:
+            await conn.execute("ROLLBACK")
+            if int(row["assigned_to"]) == int(user["id"]):
+                raise HTTPException(400, "Вы уже исполнитель этого заказа")
+            raise HTTPException(409, "Заказ уже принял другой исполнитель")
+        if st not in ("new", "has_responses", "assigned"):
+            # assigned without assignee shouldn't happen; block in_progress etc.
+            if st != "assigned":
+                await conn.execute("ROLLBACK")
+                raise HTTPException(400, "Заказ нельзя принять в текущем статусе")
+        cur = await conn.execute(
+            """UPDATE orders SET assigned_to=?, status='assigned', updated_at=datetime('now')
+               WHERE id=? AND assigned_to IS NULL AND status IN ('new','has_responses')""",
+            (user["id"], oid),
+        )
+        if cur.rowcount != 1:
+            await conn.execute("ROLLBACK")
+            raise HTTPException(409, "Заказ уже принял другой исполнитель")
+        # Mark/create response as accepted for history consistency
+        cur = await conn.execute(
+            "SELECT id FROM responses WHERE order_id=? AND user_id=?", (oid, user["id"]),
+        )
+        resp = await cur.fetchone()
+        if resp:
+            await conn.execute(
+                "UPDATE responses SET status='accepted' WHERE id=?", (resp["id"],),
+            )
+        else:
+            await conn.execute(
+                "INSERT INTO responses(order_id,user_id,note,status) VALUES(?,?,?,?)",
+                (oid, user["id"], "", "accepted"),
+            )
+        await conn.execute(
+            "UPDATE responses SET status='rejected' WHERE order_id=? AND user_id!=? AND status='pending'",
+            (oid, user["id"]),
+        )
+        await conn.execute(
+            "INSERT INTO order_history(order_id,user_id,action,detail) VALUES(?,?,?,?)",
+            (oid, user["id"], "accepted", f"user_id={user['id']}"),
+        )
+        await conn.commit()
+    except HTTPException:
+        raise
+    except Exception as e:
+        try:
+            await conn.execute("ROLLBACK")
+        except Exception:
+            pass
+        raise HTTPException(500, f"Ошибка принятия: {type(e).__name__}")
+    finally:
+        await conn.close()
+    targets = set(await _admin_ids())
+    targets.add(user["id"])
+    await hub.send_to(targets, "order_accepted", {"order_id": oid, "user_id": user["id"]})
+    await hub.broadcast_all("order_updated", {"order_id": oid})
+    row = await db.fetchone("SELECT * FROM orders WHERE id=?", (oid,))
+    return await _order_dict(row, user)
+
+
+@app.post("/api/orders/{oid}/assign")
+async def assign_order(oid: int, body: AssignIn, user: dict = Depends(require_admin)):
